@@ -13,11 +13,16 @@ from model.chat import (
     _build_prompt,
     _cache_status_label,
     _checkpoint_status_label,
+    _handle_lens_command,
     DEFAULT_SAMPLE_PROMPT,
     _handle_repl_command,
+    _prompt_input_ids,
     _sample_replies,
     generate_reply_stream,
+    inspect_logit_lens,
+    logit_lens,
 )
+from model.gpt_kv_cached import GPTKVCached
 
 
 class ChatDecodeTests(unittest.TestCase):
@@ -236,6 +241,19 @@ class ChatDecodeTests(unittest.TestCase):
         self.assertFalse(show_tokens)
         self.assertTrue(use_cache)
 
+    def test_help_lists_lens_command(self):
+        handled, message, *_ = _handle_repl_command(
+            "/help",
+            temperature=0.8,
+            top_k=50,
+            show_tokens=False,
+            use_cache=True,
+            model=object(),
+        )
+
+        self.assertTrue(handled)
+        self.assertIn("/lens <text>", message)
+
     def test_cache_status_label(self):
         self.assertEqual(_cache_status_label(True), "enabled")
         self.assertEqual(_cache_status_label(False), "disabled")
@@ -299,6 +317,126 @@ class ChatDecodeTests(unittest.TestCase):
 
         self.assertEqual(replies, ["a", "a", "a"])
         self.assertEqual(model.calls, 6)
+
+
+class LogitLensTests(unittest.TestCase):
+    """Check that chat logit-lens inspection follows the normal model path.
+
+    Uses a small real transformer so residual states, tied output weights, and
+    full-vocabulary probabilities are exercised without loading a checkpoint.
+    Keeps tokenizer behavior intentionally simple and deterministic.
+    """
+    class _Tokenizer:
+        def __init__(self, vocab_size=8):
+            self.vocab_size = vocab_size
+            self.encoded_texts = []
+
+        def encode(self, text):
+            self.encoded_texts.append(text)
+            return types.SimpleNamespace(ids=[index % self.vocab_size for index in range(len(text))])
+
+        def decode(self, ids, skip_special_tokens=False):
+            return f"token-{ids[0]}"
+
+    @staticmethod
+    def _model():
+        torch.manual_seed(7)
+        return GPTKVCached(
+            vocab_size=8,
+            embed_size=8,
+            num_layers=2,
+            num_heads=2,
+            hidden_size=16,
+            context_len=8,
+            dropout=0.0,
+        ).eval()
+
+    def test_lens_separates_input_identity_and_reads_every_stage(self):
+        model = self._model()
+        input_ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
+
+        lens = logit_lens(model, input_ids)
+
+        self.assertEqual(lens["input_id"], 3)
+        self.assertEqual(
+            [row["stage"] for row in lens["rows"]],
+            ["embedding lens", "block 01", "block 02/final"],
+        )
+        for row in lens["rows"]:
+            self.assertEqual(len(row["token_ids"]), 5)
+            self.assertEqual(len(row["probabilities"]), 5)
+            self.assertEqual(row["probabilities"], sorted(row["probabilities"], reverse=True))
+
+    def test_final_lens_logits_match_normal_forward_and_use_full_softmax(self):
+        model = self._model()
+        input_ids = torch.tensor([[0, 4, 2]], dtype=torch.long)
+
+        lens = logit_lens(model, input_ids)
+        expected_logits = model(input_ids)[0, -1]
+        expected_probabilities = torch.softmax(expected_logits, dim=-1)
+        expected_probs, expected_ids = torch.topk(expected_probabilities, 5)
+
+        torch.testing.assert_close(lens["rows"][-1]["logits"], expected_logits)
+        self.assertEqual(lens["rows"][-1]["token_ids"], expected_ids.tolist())
+        self.assertEqual(lens["rows"][-1]["probabilities"], expected_probs.tolist())
+        self.assertLess(sum(lens["rows"][-1]["probabilities"]), 1.0)
+
+    def test_inspection_uses_chat_prompt_history_and_generation_truncation(self):
+        model = self._model()
+        tokenizer = self._Tokenizer()
+        old_post_training = chat_module.config.POST_TRAINING
+        chat_module.config.POST_TRAINING = True
+        try:
+            history = "old-history"
+            prompt = _build_prompt("hello", history=history)
+            output = inspect_logit_lens(model, tokenizer, prompt, context_len=4, device=torch.device("cpu"))
+        finally:
+            chat_module.config.POST_TRAINING = old_post_training
+
+        self.assertEqual(prompt, f"{history}<|USER|>hello<|END|><|ASSISTANT|>")
+        self.assertEqual(tokenizer.encoded_texts, [prompt])
+        expected_ids = [index % tokenizer.vocab_size for index in range(len(prompt))][-4:]
+        self.assertEqual(
+            _prompt_input_ids(tokenizer, prompt, 4, torch.device("cpu")).tolist(),
+            [expected_ids],
+        )
+        self.assertIn("prompt tokens: 4/4", output)
+
+    def test_lens_command_usage_does_not_generate_or_mutate_history(self):
+        model = self._model()
+        tokenizer = self._Tokenizer()
+        history = "saved history"
+
+        def forbidden_forward(*args, **kwargs):
+            raise AssertionError("/lens must not call the generation forward path")
+
+        model.forward = forbidden_forward
+
+        handled, message = _handle_lens_command(
+            "/lens",
+            model,
+            tokenizer,
+            history,
+            context_len=8,
+            device=torch.device("cpu"),
+        )
+
+        self.assertTrue(handled)
+        self.assertEqual(message, "Usage: /lens <text>")
+        self.assertEqual(history, "saved history")
+
+        handled, message = _handle_lens_command(
+            "/lens inspect this",
+            model,
+            tokenizer,
+            history,
+            context_len=8,
+            device=torch.device("cpu"),
+        )
+
+        self.assertTrue(handled)
+        self.assertIn("Logit lens", message)
+        self.assertEqual(history, "saved history")
 
 
 if __name__ == "__main__":

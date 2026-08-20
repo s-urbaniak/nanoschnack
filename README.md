@@ -198,3 +198,9 @@ Options:
 - `--max-new-tokens 128`
 - `--temperature 0.8`
 - `--top-k 50`
+
+While chatting, use `/lens <text>` to inspect the prospective prompt's final
+token column without generating a reply or changing conversation history. The
+readout first reports that input token at 100% identity, then shows the top
+five next-token predictions obtained by applying the final LayerNorm and tied
+output head to the embedding and each transformer-block residual state.

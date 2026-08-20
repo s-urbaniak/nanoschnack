@@ -127,6 +127,90 @@ def _build_prompt(user_text, history=""):
     return f"{EOS_TOKEN}{user_text}"
 
 
+def _prompt_input_ids(tokenizer, prompt, context_len, device):
+    # Keep prompt tokenization and context truncation identical for every inference readout.
+    prompt_ids = tokenizer.encode(prompt).ids
+    return torch.tensor([prompt_ids[-context_len:]], device=device, dtype=torch.long)
+
+
+def logit_lens(model, input_ids, top_k=5):
+    """Decode one prompt column at each residual-stream stage.
+
+    Applies the model's final LayerNorm and tied LM head to the embedding
+    stream and every transformer-block output.  This is a diagnostic only:
+    it neither samples tokens nor uses or changes KV-cache state.
+    """
+    if input_ids.ndim != 2 or input_ids.size(0) != 1 or input_ids.size(1) == 0:
+        raise ValueError("input_ids must have shape (1, seq_len) with seq_len greater than zero.")
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
+
+    rows = []
+    with torch.inference_mode():
+        # Keep residual states before final normalization so every readout uses the same lens.
+        hidden = model.embed_inputs(input_ids, start_pos=0)
+        stages = [("embedding lens", hidden)]
+        for index, block in enumerate(model.blocks, start=1):
+            hidden = block(hidden)
+            stage = f"block {index:02d}/final" if index == len(model.blocks) else f"block {index:02d}"
+            stages.append((stage, hidden))
+
+        # Decode each stage at the same final prompt position using a full-vocabulary softmax.
+        for stage, residual in stages:
+            logits = model.lm(model.ln(residual))[:, -1, :].squeeze(0)
+            probabilities = torch.softmax(logits, dim=-1)
+            probs, token_ids = torch.topk(probabilities, min(top_k, probabilities.numel()))
+            rows.append(
+                {
+                    "stage": stage,
+                    "logits": logits,
+                    "token_ids": token_ids.tolist(),
+                    "probabilities": probs.tolist(),
+                }
+            )
+
+    return {"input_id": int(input_ids[0, -1].item()), "rows": rows}
+
+
+def _decode_token(tokenizer, token_id, max_length=24):
+    # Render special characters visibly so every candidate remains a single compact terminal field.
+    try:
+        text = tokenizer.decode([token_id], skip_special_tokens=False)
+    except TypeError:
+        text = tokenizer.decode([token_id])
+    escaped = text.encode("unicode_escape").decode("ascii")
+    if len(escaped) > max_length:
+        escaped = f"{escaped[:max_length - 1]}…"
+    return f"'{escaped}'"
+
+
+def format_logit_lens(lens, tokenizer, prompt_token_count, context_len):
+    # Format data separately from computation so the readout is easy to test and reuse.
+    input_id = lens["input_id"]
+    input_token = _decode_token(tokenizer, input_id)
+    lines = [
+        "Logit lens",
+        f"  prompt tokens: {prompt_token_count}/{context_len}",
+        f"  column: {prompt_token_count - 1}  token={input_token}  id={input_id}",
+        f"  input identity: {input_token} 100.0%",
+        "  predicting: next token",
+    ]
+    for row in lens["rows"]:
+        candidates = " | ".join(
+            f"{_decode_token(tokenizer, token_id)} {probability * 100:.1f}%"
+            for token_id, probability in zip(row["token_ids"], row["probabilities"])
+        )
+        lines.append(f"  {row['stage']:<14} {candidates}")
+    return "\n".join(lines)
+
+
+def inspect_logit_lens(model, tokenizer, prompt, context_len, device, top_k=5):
+    # Build the same bounded model input as generation, then inspect its final prompt column.
+    input_ids = _prompt_input_ids(tokenizer, prompt, context_len, device)
+    lens = logit_lens(model, input_ids, top_k=top_k)
+    return format_logit_lens(lens, tokenizer, input_ids.size(1), context_len)
+
+
 def generate_reply_stream(
     model,
     tokenizer,
@@ -140,8 +224,7 @@ def generate_reply_stream(
     use_cache=False,
 ):
     # Stream tokens from autoregressive decoding for a single reply.
-    prompt_ids = tokenizer.encode(prompt).ids
-    input_ids = torch.tensor([prompt_ids[-context_len:]], device=device, dtype=torch.long)
+    input_ids = _prompt_input_ids(tokenizer, prompt, context_len, device)
     id_to_bytes = _build_id_to_bytes(tokenizer)
     decoder = codecs.getincrementaldecoder("utf-8")()
     if stop_id is None:
@@ -295,7 +378,7 @@ def _handle_repl_command(user_text, temperature, top_k, show_tokens, use_cache, 
     if user_text == "/help":
         return True, (
             "Commands: /help, /quit, /exit, /reset, /temp <value>, /topk <value>, "
-            "/sample <prompt>, "
+            "/sample <prompt>, /lens <text>, "
             "/debug on|off, /cache [on|off]"
         ), temperature, top_k, show_tokens, use_cache
 
@@ -349,6 +432,18 @@ def _handle_repl_command(user_text, temperature, top_k, show_tokens, use_cache, 
     return False, None, temperature, top_k, show_tokens, use_cache
 
 
+def _handle_lens_command(user_text, model, tokenizer, history, context_len, device):
+    # Inspect a prospective prompt without entering the normal generation or history-update path.
+    if user_text == "/lens":
+        return True, "Usage: /lens <text>"
+    if not user_text.startswith("/lens "):
+        return False, None
+
+    lens_text = user_text.split(maxsplit=1)[1]
+    prompt = _build_prompt(lens_text, history=history)
+    return True, inspect_logit_lens(model, tokenizer, prompt, context_len, device)
+
+
 def run_repl(model, tokenizer, context_len, max_new_tokens, temperature, top_k, device):
     # Enable basic readline navigation if available.
     try:
@@ -375,6 +470,18 @@ def run_repl(model, tokenizer, context_len, max_new_tokens, temperature, top_k, 
         if user_text == "/reset":
             print("History cleared.")
             history = ""
+            continue
+
+        lens_handled, lens_message = _handle_lens_command(
+            user_text,
+            model,
+            tokenizer,
+            history,
+            context_len,
+            device,
+        )
+        if lens_handled:
+            print(lens_message)
             continue
 
         if user_text.startswith("/sample"):
